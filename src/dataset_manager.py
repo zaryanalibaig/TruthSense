@@ -1,321 +1,308 @@
-import os
 import numpy as np
 import pandas as pd
-
-from sklearn.model_selection import train_test_split
 from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 
 class DataSetManager:
+    """Loads, cleans, splits, and prepares one dataset without data leakage."""
 
-    def __init__(self, file_path, target_column,
-                 test_size=0.20, random_state=42):
+    # Drop text columns with too many unique values (URLs, IPs, IDs)
+    MAX_CATEGORIES = 20
 
-        self.file_path = file_path
-        self.target_column = target_column
+    def __init__(self, csv_path, target_col, dataset_name, positive_label=None,
+                 drop_cols=None, test_size=0.2, random_state=42,
+                 sample_n=None, task="binary"):
+        if isinstance(csv_path, str):
+            self.csv_paths = [csv_path]
+        else:
+            self.csv_paths = list(csv_path)
+
+        self.target_col = target_col.strip()
+        self.dataset_name = dataset_name
+        self.positive_label = positive_label
+        self.drop_cols = [c.strip() for c in (drop_cols or [])]
         self.test_size = test_size
         self.random_state = random_state
+        self.sample_n = sample_n
+        self.task = task
 
-        self.data = None
-
-        self.X = None
-        self.y = None
-
+        self.df = None
         self.X_train = None
         self.X_test = None
         self.y_train = None
         self.y_test = None
 
-        self.preprocessor = None
+        self.constant_cols = []
+        self._cleaned = False
+        self._class_labels = None
+        self._feature_names = None
+        self._cache = {}
 
-        self.X_train_processed = None
-        self.X_test_processed = None
+    def _reset_results(self):
+        """Clear train/test splits and cached processed arrays."""
+        self.X_train = None
+        self.X_test = None
+        self.y_train = None
+        self.y_test = None
+        self._class_labels = None
+        self._feature_names = None
+        self._cache = {}
 
-        self.numeric_columns = []
-        self.categorical_columns = []
+    # load
+    def load(self):
+        """Read CSV file(s) into self.df and optionally take a stratified sample.
 
-    # 1. Load Dataset
-    def load_dataset(self):
+        Returns:
+            pandas.DataFrame with the loaded data.
+        """
+        frames = []
+        for path in self.csv_paths:
+            part = pd.read_csv(path, low_memory=False)
+            part.columns = part.columns.str.strip()  # CIC-IDS has leading spaces
+            frames.append(part)
+        df = pd.concat(frames, ignore_index=True)
 
-        if not os.path.exists(self.file_path):
-            raise FileNotFoundError(
-                f"Dataset not found: {self.file_path}"
+        if self.target_col not in df.columns:
+            raise KeyError(
+                f"Target column '{self.target_col}' not found. "
+                f"Columns: {list(df.columns)}"
             )
 
-        self.data = pd.read_csv(self.file_path)
+        # Remove rows with missing target and repeated header rows
+        df = df.dropna(subset=[self.target_col])
+        df[self.target_col] = df[self.target_col].astype(str).str.strip()
+        df = df[df[self.target_col] != self.target_col]
 
-        print("\nDataset Loaded Successfully!")
-        print("Dataset Shape:", self.data.shape)
+        # Convert numeric columns stored as text because of '?' or 'Infinity'
+        for col in df.columns:
+            if col != self.target_col and not pd.api.types.is_numeric_dtype(df[col]):
+                as_num = pd.to_numeric(df[col], errors="coerce")
+                if as_num.notna().sum() >= 0.9 * df[col].notna().sum():
+                    df[col] = as_num
 
-        return self.data
-
-    # 2. Display Dataset Information
-    def inspect_dataset(self):
-
-        if self.data is None:
-            raise ValueError("Load the dataset first!")
-
-        print("\n========== DATASET INFORMATION ==========")
-
-        print("\nFirst Five Rows:")
-        print(self.data.head())
-
-        print("\nDataset Shape:")
-        print(self.data.shape)
-
-        print("\nColumn Names:")
-        print(self.data.columns.tolist())
-
-        print("\nData Types:")
-        print(self.data.dtypes)
-
-        print("\nMissing Values:")
-        print(self.data.isnull().sum())
-
-        print("\nTotal Missing Values:")
-        print(self.data.isnull().sum().sum())
-
-        print("\nDuplicate Rows:")
-        print(self.data.duplicated().sum())
-
-        if self.target_column in self.data.columns:
-
-            print("\nClass Distribution:")
-            print(
-                self.data[self.target_column].value_counts(
-                    dropna=False
+        # Take a stratified subsample for huge files and the percentage is same as class
+        if self.sample_n is not None and self.sample_n < len(df):
+            n_classes = df[self.target_col].nunique()
+            min_count = df[self.target_col].value_counts().min()
+            if min_count >= 2 and self.sample_n >= n_classes and (len(df) - self.sample_n) >= n_classes:
+                df, _ = train_test_split(
+                    df,
+                    train_size=self.sample_n,
+                    stratify=df[self.target_col],
+                    random_state=self.random_state,
                 )
-            )
+            else:
+                df = df.sample(n=self.sample_n, random_state=self.random_state)
 
-    # 3. Separate Features and Target
-    def separate_features(self):
+        self.df = df.reset_index(drop=True)
+        self._cleaned = False
+        self._reset_results()
+        return self.df
 
-        if self.data is None:
-            raise ValueError("Load the dataset first!")
+    # inspect
+    def inspect(self):
+        """Summarize dataset shape, missing values, infinities, duplicates, and classes.
+        Returns : dict with shape, dtypes, missing, n_inf, n_duplicates, class_counts, class_pct, constant_cols.
+        """
+        if self.df is None:
+            self.load()
+        df = self.df
 
-        if self.target_column not in self.data.columns:
-            raise ValueError(
-                f"Target column '{self.target_column}' not found!"
-            )
+        numbers = df.select_dtypes(include="number")
+        n_inf = int(np.isinf(numbers).sum().sum())
 
-        # Remove rows having missing target values
-        self.data = self.data.dropna(
-            subset=[self.target_column]
-        ).copy()
+        missing = df.isna().sum()
+        missing = missing[missing > 0].to_dict()
 
-        # Features
-        self.X = self.data.drop(
-            columns=[self.target_column]
+        counts = df[self.target_col].value_counts()
+        pct = (counts / counts.sum() * 100).round(2)
+
+        features = df.drop(columns=[self.target_col])
+        constant_cols = [c for c in features.columns if features[c].nunique() <= 1]
+
+        info = {
+            "shape": df.shape,
+            "dtypes": {c: str(t) for c, t in df.dtypes.items()},
+            "missing": missing,
+            "n_inf": n_inf,
+            "n_duplicates": int(df.duplicated().sum()),
+            "class_counts": counts.to_dict(),
+            "class_pct": pct.to_dict(),
+            "constant_cols": constant_cols,
+        }
+
+        print(f"{self.dataset_name}")
+        print("Shape             :", info["shape"])
+        print("Columns w/ missing:", len(missing))
+        print("Infinite values   :", n_inf)
+        print("Duplicate rows    :", info["n_duplicates"])
+        print("Constant columns  :", len(constant_cols))
+        print("Class counts      :", info["class_counts"])
+        print("Class percentages :", info["class_pct"])
+        return info
+
+    # clean
+    def clean(self):
+        """Replace +/-inf with NaN and drop drop_cols, duplicates, and constant columns.
+        Does nOT impute or scale to prevent data leakage 
+        returns a cleaned pandas.DataFrame."""
+        if self.df is None:
+            self.load()
+        if self._cleaned:
+            return self.df
+
+        df = self.df.replace([np.inf, -np.inf], np.nan)
+        cols_to_drop = [c for c in self.drop_cols if c in df.columns]
+        if cols_to_drop:
+            df = df.drop(columns=cols_to_drop)
+        df = df.drop_duplicates()
+
+        features = df.drop(columns=[self.target_col])
+        self.constant_cols = [c for c in features.columns if features[c].nunique() <= 1]
+        if self.constant_cols:
+            df = df.drop(columns=self.constant_cols)
+
+        self.df = df.reset_index(drop=True)
+        self._cleaned = True
+        self._reset_results()
+        return self.df
+
+    # Target helper
+    def _encode_target(self, target_series):
+        """Convert target labels into integer class IDs (binary: positive = 1)."""
+        labels = target_series.astype(str).str.strip()
+
+        if self.task == "binary":
+            if self.positive_label is not None:
+                pos = str(self.positive_label).strip()
+                if not (labels == pos).any():
+                    raise ValueError(
+                        f"positive_label {pos!r} not found in target column")
+                y = (labels == pos).astype(int).to_numpy()
+                neg_labels = sorted(set(labels[labels != pos]))
+                neg_name = neg_labels[0] if len(neg_labels) == 1 else "Benign"
+                return y, [neg_name, pos]
+
+            # If positive_label is None (e.g. CIC-IDS), treat Benign/Legitimate/0 as 0
+            lower = labels.str.lower()
+            neg_words = {"benign", "legitimate", "normal", "0", "no", "false"}
+            if lower.isin(neg_words).any():
+                y = (~lower.isin(neg_words)).astype(int).to_numpy()
+                return y, ["Benign", "Malicious"]
+
+            unique = sorted(labels.unique())
+            if len(unique) > 2:
+                raise ValueError(
+                    f"Binary task has {len(unique)} labels {unique}. Set "
+                    "positive_label or use task='multiclass'.")
+            pos = unique[-1]
+            y = (labels == pos).astype(int).to_numpy()
+            return y, [unique[0], pos]
+
+        # Multiclass: sort unique labels alphabetically
+        unique = sorted(labels.unique())
+        mapping = {name: idx for idx, name in enumerate(unique)}
+        y = labels.map(mapping).to_numpy()
+        return y, unique
+
+    # split
+    def split(self):
+        """Split cleaned data into stratified train and test sets."""
+        if self.df is None:
+            self.load()
+        if not self._cleaned:
+            self.clean()
+
+        y, self._class_labels = self._encode_target(self.df[self.target_col])
+        X = self.df.drop(columns=[self.target_col])
+
+        # Drop high cardinality text columns (to overcome overfitting )
+        for col in X.select_dtypes(exclude="number").columns:
+            if X[col].nunique() > self.MAX_CATEGORIES:
+                print(f"Dropping text column '{col}' ({X[col].nunique()} unique values)")
+                X = X.drop(columns=[col])
+
+        stratify = y if np.bincount(y).min() >= 2 else None
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=self.test_size, random_state=self.random_state,
+            stratify=stratify
         )
 
-        # Target
-        self.y = self.data[self.target_column]
+        self.X_train = X_train.reset_index(drop=True)
+        self.X_test = X_test.reset_index(drop=True)
+        self.y_train = y_train
+        self.y_test = y_test
+        self._cache = {}
+        self._feature_names = None
 
-        # Replace infinite numerical values with NaN
-        self.X = self.X.replace(
-            [np.inf, -np.inf], np.nan
-        )
+    # preprocess
+    def build_preprocessor(self, scale):
+        """Create the unfitted ColumnTransformer for the training columns.
 
-        print("\nFeatures and Target Separated!")
-        print("Features Shape:", self.X.shape)
-        print("Target Shape:", self.y.shape)
+        Args:
+            scale: whether to standardize numeric features.
 
-        return self.X, self.y
-
-    # 4. Split Dataset into Training and Testing
-    def split_dataset(self):
-
-        if self.X is None or self.y is None:
-            self.separate_features()
-
-        # Stratification preserves class proportions
-        stratify_data = None
-
-        class_counts = self.y.value_counts()
-
-        if len(class_counts) > 1 and class_counts.min() >= 2:
-            stratify_data = self.y
-
-        try:
-            (
-                self.X_train,
-                self.X_test,
-                self.y_train,
-                self.y_test
-            ) = train_test_split(
-                self.X,
-                self.y,
-                test_size=self.test_size,
-                random_state=self.random_state,
-                stratify=stratify_data
-            )
-
-        except ValueError:
-            # Fallback for datasets where stratification
-            # is not possible with the selected test size
-            (
-                self.X_train,
-                self.X_test,
-                self.y_train,
-                self.y_test
-            ) = train_test_split(
-                self.X,
-                self.y,
-                test_size=self.test_size,
-                random_state=self.random_state
-            )
-
-        print("\nDataset Split Successfully!")
-
-        print("Training Features:", self.X_train.shape)
-        print("Testing Features:", self.X_test.shape)
-
-        print("Training Labels:", self.y_train.shape)
-        print("Testing Labels:", self.y_test.shape)
-
-        return (
-            self.X_train,
-            self.X_test,
-            self.y_train,
-            self.y_test
-        )
-
-    # 5. Create Preprocessing Pipeline
-    def create_preprocessor(self):
-
+        Returns:
+            sklearn ColumnTransformer.
+        """
         if self.X_train is None:
-            raise ValueError("Split the dataset first!")
+            raise RuntimeError("Call split() before build_preprocessor().")
 
-        # Identify numerical columns
-        self.numeric_columns = (
-            self.X_train.select_dtypes(
-                include=["number"]
-            ).columns.tolist()
+        num_cols = self.X_train.select_dtypes(include="number").columns.tolist()
+        cat_cols = [c for c in self.X_train.columns if c not in num_cols]
+
+        num_steps = [("imputer", SimpleImputer(strategy="median"))]
+        if scale:
+            num_steps.append(("scaler", StandardScaler()))
+
+        cat_steps = [
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("onehot", OneHotEncoder(handle_unknown="ignore",
+                                     sparse_output=False)),
+        ]
+
+        return ColumnTransformer(
+            [("num", Pipeline(num_steps), num_cols),
+             ("cat", Pipeline(cat_steps), cat_cols)],
+            verbose_feature_names_out=False,
         )
 
-        # Identify categorical columns
-        self.categorical_columns = (
-            self.X_train.select_dtypes(
-                exclude=["number"]
-            ).columns.tolist()
-        )
+    def get_processed(self, scale):
+        """Fit preprocessing on X_train only, transform train and test, cache.
 
-        # Numerical preprocessing
-        numeric_pipeline = Pipeline(
-            steps=[
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler())
-            ]
-        )
+        Args:
+            scale: True for LR/KNN/SVC, False for trees.
 
-        # Categorical preprocessing
-        categorical_pipeline = Pipeline(
-            steps=[
-                ("imputer", SimpleImputer(
-                    strategy="most_frequent"
-                )),
-                ("encoder", OneHotEncoder(
-                    handle_unknown="ignore"
-                ))
-            ]
-        )
+        Returns:
+            Tuple (X_train_p, X_test_p, y_train, y_test).
+        """
+        if self.X_train is None or self.X_test is None:
+            raise RuntimeError("Call split() before get_processed().")
 
-        # Combine both pipelines
-        transformers = []
+        if scale in self._cache:
+            return self._cache[scale]
 
-        if self.numeric_columns:
-            transformers.append(
-                ("numeric", numeric_pipeline,
-                 self.numeric_columns)
-            )
+        preprocessor = self.build_preprocessor(scale)
+        X_train_p = preprocessor.fit_transform(self.X_train)
+        X_test_p = preprocessor.transform(self.X_test)
+        self._feature_names = list(preprocessor.get_feature_names_out())
 
-        if self.categorical_columns:
-            transformers.append(
-                ("categorical", categorical_pipeline,
-                 self.categorical_columns)
-            )
+        result = (X_train_p, X_test_p, self.y_train, self.y_test)
+        self._cache[scale] = result
+        return result
 
-        self.preprocessor = ColumnTransformer(
-            transformers=transformers,
-            remainder="drop"
-        )
+    @property
+    def feature_names(self):
+        """Column names after one hot encoding."""
+        if self._feature_names is None:
+            self.get_processed(False)
+        return self._feature_names
 
-        print("\nPreprocessing Pipeline Created!")
-
-        print("Numerical Columns:", self.numeric_columns)
-        print("Categorical Columns:", self.categorical_columns)
-
-        return self.preprocessor
-
-    # 6. Apply Preprocessing
-    def preprocess_data(self):
-
-        if self.X_train is None:
-            self.split_dataset()
-
-        if self.preprocessor is None:
-            self.create_preprocessor()
-
-        # Fit ONLY on training data
-        self.X_train_processed = (
-            self.preprocessor.fit_transform(
-                self.X_train
-            )
-        )
-
-        # Transform testing data using training parameters
-        self.X_test_processed = (
-            self.preprocessor.transform(
-                self.X_test
-            )
-        )
-
-        print("\nPreprocessing Completed!")
-
-        print(
-            "Processed Training Shape:",
-            self.X_train_processed.shape
-        )
-
-        print(
-            "Processed Testing Shape:",
-            self.X_test_processed.shape
-        )
-
-        return (
-            self.X_train_processed,
-            self.X_test_processed
-        )
-
-    # 7. Complete Dataset Preparation
-    def prepare_dataset(self):
-
-        self.load_dataset()
-
-        self.inspect_dataset()
-
-        self.separate_features()
-
-        self.split_dataset()
-
-        self.preprocess_data()
-
-        print("\nDataset is Ready for Model Training!")
-
-        return (
-            self.X_train_processed,
-            self.X_test_processed,
-            self.y_train,
-            self.y_test
-        )
-
-    # 8. Get Processed Feature Names
-    def get_feature_names(self):
-
-        if self.preprocessor is None:
-            raise ValueError("Preprocess the dataset first!")
-
-        return self.preprocessor.get_feature_names_out()
+    @property
+    def class_labels(self):
+        """Original target label names in encoded order [0, 1,2,...]"""
+        return self._class_labels
