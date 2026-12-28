@@ -9,7 +9,7 @@ sns.set_theme(style="whitegrid")
 
 class Visualizer:
 
-    def __init__(self, output_dir="outputs"):
+    def __init__(self, output_dir="outputsclear"):
 
         self.output_dir = output_dir
 
@@ -19,7 +19,7 @@ class Visualizer:
         )
 
         print("Visualizer initialized successfully!")
-        
+
 
     # 1. Plot Class Distribution
     def plot_class_distribution(
