@@ -219,6 +219,8 @@ class Visualizer:
         """Compare models across evaluation metrics."""
         if model_column not in comparison_data.columns and "model" in comparison_data.columns:
             model_column = "model"
+            if metrics is None:
+                metrics = ["test_accuracy", "precision", "recall", "f1"]
 
         metric_cols = list(metrics) if metrics is not None else ["Accuracy", "F1-Score"]
         required_columns = [model_column] + metric_cols
@@ -424,7 +426,7 @@ class Visualizer:
         self._save_and_show("depth_curve.png", "Depth curve plot")
 
     # 14. Plot Feature Importance
-    def plot_feature_importance(self, importances, top_n=15, title="Feature Importance"):
+    def plot_feature_importance(self, importances, top_n=15, title="Feature Importance", fname="feature_importance.png"):
         """Plot top_n feature importances as a horizontal bar chart."""
         top_imp = importances.head(top_n).sort_values(ascending=True)
 
@@ -434,7 +436,7 @@ class Visualizer:
         plt.xlabel("Importance")
         plt.tight_layout()
 
-        self._save_and_show("feature_importance.png", "Feature importance plot")
+        self._save_and_show(fname, "Feature importance plot")
 
     # 15. Plot False Positives and False Negatives
     def plot_fp_fn(self, fp_fn_df):
